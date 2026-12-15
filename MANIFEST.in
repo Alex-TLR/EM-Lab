@@ -1,0 +1,2 @@
+include analyze.py measure_hall.py measure_voltage.py scan_instruments.py visa_voltage.py requirements.txt
+prune results

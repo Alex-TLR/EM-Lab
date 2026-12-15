@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voltage-measurement"
+version = "0.2.0"
+description = "USB instrument discovery, DC voltage measurement, and analysis"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "pyvisa",
+    "pyvisa-py[usb]",
+    "pyserial",
+    "matplotlib",
+]
+
+[project.scripts]
+voltage-scan = "voltage_measurement.scan_instruments:main"
+voltage-measure = "voltage_measurement.measure_voltage:main"
+hall-measure = "voltage_measurement.measure_hall:main"
+voltage-analyze = "voltage_measurement.analyze:main"
+
+[tool.setuptools.packages.find]
+include = ["voltage_measurement*"]
