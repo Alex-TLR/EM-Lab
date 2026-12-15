@@ -1,4 +1,4 @@
-/__pycache__/
-/voltage_measurement/__pycache__/
-/results/
-/dist/
+__pycache__/
+voltage_measurement/__pycache__/
+results/
+dist/
