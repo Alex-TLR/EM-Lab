@@ -1,12 +1,15 @@
-"""Take repeated Nvis 622 Hall-voltage measurements and save them to a text file."""
+"""Collect repeated Nvis 622 readings for Hall probe experiments.
+
+The command saves Hall voltage, probe current, heater current, and temperature
+to a text file for subsequent analysis.
+"""
 
 import argparse
 from datetime import datetime
 from pathlib import Path
 
-from .measure_voltage import nonnegative_float, positive_int
-from .nvis_voltage import measure_nvis_voltage
-from .visa_voltage import RESULTS_DIR
+from .measurement_common import RESULTS_DIR, nonnegative_float, positive_int
+from .nvis_hall_probe import measure_nvis_voltage
 
 
 def main() -> int:

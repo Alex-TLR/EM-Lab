@@ -1,4 +1,5 @@
 __pycache__/
-voltage_measurement/__pycache__/
+measurement/__pycache__/
 results/
 dist/
+.vscode/

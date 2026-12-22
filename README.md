@@ -1,4 +1,4 @@
-# D4Temp Voltage Tool
+# Electrical measurements
 
 An installable tool for USB instrument discovery, repeated DC voltage
 measurements, text-file storage, statistics, and a PNG histogram.
@@ -18,16 +18,28 @@ source .venv/bin/activate
 python -m pip install .
 ```
 
+The Python import package is named `measurement` (formerly
+`voltage_measurement`). After updating an existing installation, reinstall the
+package to update its command entry points and change any old Python imports.
+
 Linux users may need a udev rule that gives their user access to the USB
 instrument.
 
 ## Commands
 
-Find USB instruments:
+Find USB VISA instruments and Nvis 622 units on serial ports:
 
 ```bash
 voltage-scan
 ```
+
+The scanner opens every detected serial port at 9600 baud and sends the Nvis
+identification command, so other serial equipment may be affected. A
+nonresponding port can take up to one second; access errors are printed.
+To list VISA resources and serial ports without sending identification commands,
+use `voltage-scan --no-idn`. Serial ports listed this way are not identified as
+Nvis devices. Discovery does not change how `hall-measure` connects: provide
+its serial port explicitly.
 
 Scan for a connected USB instrument and take 100 measurements (the default):
 
@@ -68,6 +80,13 @@ These settings are intended for the 34450A; other instruments may not support
 them. The interval is an additional pause between readings, not the
 instrument's measurement speed.
 
+For a connected 34450A, Python callers can use
+`measurement.visa_voltage.get_34450a_dc_voltage_ranges(resource)` to
+identify the instrument and obtain its nominal DC voltage ranges. The ranges
+are model-specific reference data, not a list queried from the instrument;
+see the [PyMeasure 34450A driver](https://pymeasure.readthedocs.io/en/latest/api/instruments/agilent/agilent34450A.html)
+for the range values. This check does not change the instrument settings.
+
 For the Nvis 622 Hall measurement unit, use the separate `hall-measure`
 command and specify its serial port:
 
@@ -80,13 +99,74 @@ the tool converts it to volts. Each output row also includes probe current (mA),
 heater current (mA), and temperature (degrees C), with column names indicating
 the units. These values are also printed for each reading. Voltage analysis
 reads the voltage column from both Hall and VISA files.
-USB VISA scanning does not find serial ports. `--mode` and `--range` are not
+The automatic VISA scan in `voltage-measure` does not find serial ports.
+`--mode` and `--range` are not
 available for the Nvis 622. Hall readings default to
 `results/hall_YYYYMMDD_HHMMSS.txt`; `-i` and
 `-o` work as with `voltage-measure`.
 The earlier `voltage-measure --instrument nvis622` form remains available.
+The VISA and Nvis instrument modules are independent; shared measurement file
+handling is provided by `measurement.measurement_common`.
 
-Use the filename printed by either measurement command to calculate the mean and
+For a Voltech PM1000+ connected through its USB peripheral port, record the
+results currently selected on the analyzer:
+
+```bash
+power-measure -n 20 -i 1
+```
+
+The command finds USB VISA resources or accepts one as its first argument.
+It checks the instrument identity and adds watts to the display selection if
+necessary, without clearing the other selected results. It saves the analyzer's
+field labels and raw values as timestamped, tab-separated rows in
+`results/power_YYYYMMDD_HHMMSS.txt`; use `-o` to choose another file. If the
+selection changes during a run, recording stops rather than mislabeling data.
+Previously recorded rows remain in the file. The analyzer updates its results
+approximately every 0.5 seconds, so faster polling can repeat values.
+These power files are not input to `voltage-analyze`.
+
+### Live PM1000+ trends
+
+Connect the analyzer to its USB peripheral port and select RMS voltage
+(`Vrms`) and RMS current (`Arms`) on the analyzer. From this directory, run:
+
+```bash
+python measure_power.py --live -n 100 -i 1
+```
+
+Or, after installing or reinstalling the package, use:
+
+```bash
+power-measure --live -n 100 -i 1
+```
+
+- `--live` opens a window with separately scaled plots for power (W), RMS
+  voltage (V), and RMS current (A), against elapsed time in seconds.
+- `-n 100` records 100 readings (the default). Measurement then stops, and the
+  plot remains open until you close it.
+- `-i 1` waits one second between readings (the default). Communication and
+  plotting add time, so this is not an exact sampling period.
+- `-o path/to/file.txt` optionally chooses the output file. Existing files at
+  that path are overwritten. Without it, readings go to the `results/` file
+  described above.
+
+The command scans for USB VISA instruments unless a resource is supplied as
+the first argument. It adds watts to the analyzer's selection if necessary and
+saves **all** selected values, not just the three plotted values. A graphical
+Matplotlib backend is required. Closing the window before the requested count,
+changing the analyzer's selection, or encountering an invalid plotted value
+stops the run with an error; already saved readings remain in the file.
+
+These are measurement trends, not instantaneous signal waveforms. The analyzer
+updates results approximately every 0.5 seconds, so faster polling can repeat
+values. Run `python measure_power.py --help` for the available options.
+
+On Linux, USB access permissions may be needed for the PM1000+ (USB vendor
+`abcd`, product `03e8`). Temporary device permission changes are lost on
+disconnect. The PM1000+ uses line-feed termination, which the power command
+sets automatically.
+
+Use the filename printed by a voltage or Hall measurement command to calculate the mean and
 sample standard deviation and save a histogram. For example:
 
 ```bash
@@ -157,7 +237,7 @@ within-group standard deviations can be smaller than the overall spread.
 
 ## Measurement rounding
 
-The measurement-independent `voltage_measurement.rounding.round_measurement`
+The measurement-independent `measurement.rounding.round_measurement`
 function accepts a mean and its uncertainty and is intended to return the
 rounded pair. Rounding rules have not yet been defined, so it currently raises
 `NotImplementedError`; existing measurement and analysis output is unchanged.
@@ -176,6 +256,7 @@ Then run the scripts directly:
 python scan_instruments.py
 python measure_voltage.py
 python measure_hall.py /dev/ttyACM0
+python measure_power.py
 python analyze.py results/your_file.txt --grouped
 ```
 

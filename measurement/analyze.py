@@ -1,4 +1,8 @@
-"""Analyze the text file saved by voltage-measure.
+"""Analyze repeated measurements saved by voltage-measure.
+
+This module provides functions for calculating statistics from repeated
+measurements of a single quantity, such as voltage or resistance, taken over
+short intervals.
 
 Use the path printed after measuring:
     voltage-analyze results/voltage_20261130_163154.txt
@@ -10,11 +14,27 @@ import statistics
 from pathlib import Path
 from typing import Optional, Union
 
-from .visa_voltage import RESULTS_DIR, read_voltage_file
+from .measurement_common import RESULTS_DIR, read_voltage_file
 
 
 def calculate(values: list[float]) -> tuple[float, float]:
-    """Return the mean and sample standard deviation."""
+    """Return the arithmetic mean and sample standard deviation of readings.
+
+    A single reading has a standard deviation of 0.0. An empty list is not
+    valid input.
+
+    Args:
+        values: One or more measurements of the same quantity.
+
+    Returns:
+        A tuple containing the mean and sample standard deviation.
+
+    Example:
+        >>> calculate([1.0, 2.0, 3.0])
+        (2.0, 1.0)
+        >>> calculate([2.0])
+        (2.0, 0.0)
+    """
     mean = statistics.mean(values)
     standard_deviation = statistics.stdev(values) if len(values) > 1 else 0.0
     return mean, standard_deviation
@@ -23,26 +43,90 @@ def calculate(values: list[float]) -> tuple[float, float]:
 def calculate_grouped(
     values: list[float],
 ) -> tuple[list[float], float, list[int], list[float]]:
-    """Return group means, deviation of the means, sizes, and group deviations."""
+    """Calculate statistics for five consecutive groups of readings.
+
+    The readings are split into five groups of nearly equal size. If the total
+    is not divisible by five, the first groups contain one extra reading.
+    At least 50 readings are required.
+
+    Args:
+        values: Readings of one measured quantity, in their original order.
+
+    Returns:
+        A tuple containing the five group means, the sample standard deviation
+        of those means, the number of readings in each group, and each group's
+        sample standard deviation, in that order.
+
+    Raises:
+        ValueError: If fewer than 50 readings are provided.
+
+    Example:
+        >>> group_means, _, group_measurement_counts, _ = calculate_grouped(list(range(50)))
+        >>> group_means
+        [4.5, 14.5, 24.5, 34.5, 44.5]
+        >>> group_measurement_counts
+        [10, 10, 10, 10, 10]
+    """
     if len(values) < 50:
         raise ValueError("grouped analysis requires at least 50 readings")
-    size, remainder = divmod(len(values), 5)
-    sizes = [size + (index < remainder) for index in range(5)]
-    means = []
-    deviations = []
-    start = 0
-    for group_size in sizes:
-        group_mean, group_deviation = calculate(values[start : start + group_size])
-        means.append(group_mean)
-        deviations.append(group_deviation)
-        start += group_size
-    return means, statistics.stdev(means), sizes, deviations
+    measurements_per_group, groups_with_extra_measurement = divmod(len(values), 5)
+    group_measurement_counts = [
+        measurements_per_group + (group_index < groups_with_extra_measurement)
+        for group_index in range(5)
+    ]
+    group_means = []
+    group_standard_deviations = []
+    group_start_index = 0
+    for group_measurement_count in group_measurement_counts:
+        group_mean, group_standard_deviation = calculate(
+            values[group_start_index : group_start_index + group_measurement_count]
+        )
+        group_means.append(group_mean)
+        group_standard_deviations.append(group_standard_deviation)
+        group_start_index += group_measurement_count
+    return (
+        group_means,
+        statistics.stdev(group_means),
+        group_measurement_counts,
+        group_standard_deviations,
+    )
 
 
 def save_histogram(
     values: list[float], output: Path, bins: Optional[int] = None
 ) -> None:
-    """Save a voltage histogram as a PNG file."""
+    """Save a histogram of the measurements as a PNG file.
+
+    If ``bins`` is provided, Matplotlib divides the data range into that many
+    equal-width bins. Otherwise, this function calculates bin edges using the
+    sample standard deviation; constant readings use a single bin. The
+    histogram is saved to ``output`` using Matplotlib's non-interactive Agg
+    backend.
+
+    Args:
+        values: Measurements to plot.
+        output: Destination path for the PNG image.
+        bins: Optional number of bins. If omitted, choose bin edges based on
+            the sample standard deviation.
+
+    Examples:
+        Specify a positive integer to use 10 equal-width bins:
+
+            save_histogram(
+                [1.0, 2.0, 3.0],
+                Path("voltage_histogram.png"),
+                bins=10,
+            )
+
+        Omit ``bins`` to calculate the edges automatically. For these
+        readings, the sample standard deviation is 1.0 and the calculated
+        edges are [1.0, 2.0, 3.0]:
+
+            save_histogram([1.0, 2.0, 3.0], Path("automatic_histogram.png"))
+
+        The edge list is generated internally; ``bins`` accepts an integer,
+        not a list of edges.
+    """
     import matplotlib
 
     matplotlib.use("Agg")

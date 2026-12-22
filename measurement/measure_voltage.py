@@ -5,24 +5,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from .nvis_voltage import measure_nvis_voltage
-from .visa_voltage import RESULTS_DIR, measure_voltage, parse_voltage_range, scan_usb
-
-
-def positive_int(value: str) -> int:
-    """Parse an integer greater than zero."""
-    parsed = int(value)
-    if parsed < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return parsed
-
-
-def nonnegative_float(value: str) -> float:
-    """Parse a number greater than or equal to zero."""
-    parsed = float(value)
-    if parsed < 0:
-        raise argparse.ArgumentTypeError("cannot be negative")
-    return parsed
+from .measurement_common import RESULTS_DIR, nonnegative_float, positive_int
+from .nvis_hall_probe import measure_nvis_voltage
+from .scan_instruments import scan_usb
+from .visa_voltage import measure_voltage, parse_voltage_range
 
 
 def voltage_range_argument(value: str) -> str:

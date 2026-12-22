@@ -1,7 +1,6 @@
-"""Compatibility entry point for USB instrument discovery."""
+"""Compatibility entry point for instrument discovery."""
 
-from voltage_measurement.scan_instruments import main
-from voltage_measurement.visa_voltage import scan_usb
+from measurement.scan_instruments import main, scan_nvis, scan_usb
 
 
 if __name__ == "__main__":

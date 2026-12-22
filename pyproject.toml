@@ -16,10 +16,11 @@ dependencies = [
 ]
 
 [project.scripts]
-voltage-scan = "voltage_measurement.scan_instruments:main"
-voltage-measure = "voltage_measurement.measure_voltage:main"
-hall-measure = "voltage_measurement.measure_hall:main"
-voltage-analyze = "voltage_measurement.analyze:main"
+voltage-scan = "measurement.scan_instruments:main"
+voltage-measure = "measurement.measure_voltage:main"
+hall-measure = "measurement.measure_hall:main"
+power-measure = "measurement.measure_power:main"
+voltage-analyze = "measurement.analyze:main"
 
 [tool.setuptools.packages.find]
-include = ["voltage_measurement*"]
+include = ["measurement", "measurement.*"]

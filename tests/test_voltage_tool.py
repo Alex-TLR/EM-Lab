@@ -8,19 +8,29 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from voltage_measurement.analyze import calculate, calculate_grouped, save_histogram
-from voltage_measurement import measure_hall as hall_cli
-from voltage_measurement import measure_voltage as measure_cli
-from voltage_measurement.nvis_voltage import measure_nvis_voltage
-from voltage_measurement.rounding import round_measurement
-from voltage_measurement.visa_voltage import measure_voltage, read_voltage_file, scan_usb
+from measurement.analyze import calculate, calculate_grouped, save_histogram
+from measurement import measure_hall as hall_cli
+from measurement import measure_power as power_cli
+from measurement import measure_voltage as measure_cli
+from measurement import scan_instruments as scan_cli
+from measurement.nvis_hall_probe import measure_nvis_voltage
+from measurement.live_power_plot import LivePowerPlot
+from measurement.pm1000_power import measure_power
+from measurement.rounding import round_measurement
+from measurement.visa_voltage import (
+    get_34450a_dc_voltage_ranges,
+    measure_voltage,
+    read_voltage_file,
+    scan_usb,
+)
 
 
 class FakeInstrument:
@@ -86,6 +96,28 @@ class FakeSerial:
 
 
 class VoltageToolTests(unittest.TestCase):
+    def test_instrument_modules_import_independently(self):
+        cases = (
+            ("measurement.nvis_hall_probe", "measurement.visa_voltage"),
+            ("measurement.measure_hall", "measurement.visa_voltage"),
+            ("measurement.visa_voltage", "measurement.nvis_hall_probe"),
+        )
+        for module, blocked_module in cases:
+            with self.subTest(module=module):
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import importlib, sys; "
+                        f"sys.modules[{blocked_module!r}] = None; "
+                        f"importlib.import_module({module!r})",
+                    ],
+                    cwd=ROOT,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
     def install_pyvisa(self, manager):
         module = types.ModuleType("pyvisa")
         module.ResourceManager = lambda _backend: manager
@@ -178,6 +210,110 @@ class VoltageToolTests(unittest.TestCase):
             result = scan_usb(backend="@other")
 
         self.assertEqual(result, [("USB0::1::2::3::INSTR", "FAKE,DMM,123,1.0")])
+        self.assertTrue(device.closed)
+        self.assertTrue(manager.closed)
+
+    def test_scan_nvis_probes_serial_ports_and_reports_access_errors(self):
+        serial_module = types.ModuleType("serial")
+        tools_module = types.ModuleType("serial.tools")
+        ports_module = types.ModuleType("serial.tools.list_ports")
+        ports_module.comports = lambda: [
+            types.SimpleNamespace(device=name) for name in ("nvis", "other", "busy")
+        ]
+        tools_module.list_ports = ports_module
+        devices = {
+            "nvis": FakeSerial([b"d\r\n"]),
+            "other": FakeSerial([b"other\n"]),
+            "busy": FakeSerial([]),
+        }
+        errors = io.StringIO()
+        with (
+            patch.dict(sys.modules, {
+                "serial": serial_module,
+                "serial.tools": tools_module,
+                "serial.tools.list_ports": ports_module,
+            }),
+            patch.object(scan_cli, "_create_nvis_serial", side_effect=lambda name, _: devices[name]),
+            patch.object(devices["busy"], "open", side_effect=OSError("port busy")),
+            redirect_stderr(errors),
+        ):
+            result = scan_cli.scan_nvis()
+        self.assertEqual(result, [("nvis", "Nvis 622 (matching identification response)")])
+        self.assertEqual(devices["nvis"].writes, [b"c"])
+        self.assertEqual(devices["other"].writes, [b"c"])
+        self.assertTrue(all(device.closed for device in devices.values()))
+        self.assertIn("busy", errors.getvalue())
+        self.assertIn("port busy", errors.getvalue())
+
+    def test_scan_nvis_without_identification_does_not_open_ports(self):
+        serial_module = types.ModuleType("serial")
+        tools_module = types.ModuleType("serial.tools")
+        ports_module = types.ModuleType("serial.tools.list_ports")
+        ports_module.comports = lambda: [types.SimpleNamespace(device="port1")]
+        tools_module.list_ports = ports_module
+        with (
+            patch.dict(sys.modules, {
+                "serial": serial_module,
+                "serial.tools": tools_module,
+                "serial.tools.list_ports": ports_module,
+            }),
+            patch.object(scan_cli, "_create_nvis_serial") as create_port,
+        ):
+            result = scan_cli.scan_nvis(identify=False)
+        self.assertEqual(result, [("port1", "serial port (not identified)")])
+        create_port.assert_not_called()
+
+    def test_scan_cli_searches_both_types_and_respects_no_idn(self):
+        for no_idn in (False, True):
+            with (
+                self.subTest(no_idn=no_idn),
+                patch.object(scan_cli, "scan_usb", return_value=[("usb", "VISA")]) as visa,
+                patch.object(scan_cli, "scan_nvis", return_value=[("serial", "Nvis")]) as nvis,
+                patch.object(sys, "argv", ["voltage-scan"] + (["--no-idn"] if no_idn else [])),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                self.assertEqual(scan_cli.main(), 0)
+                visa.assert_called_once_with(identify=not no_idn)
+                nvis.assert_called_once_with(identify=not no_idn)
+                self.assertIn("usb", output.getvalue())
+                self.assertIn("serial", output.getvalue())
+
+    def test_34450a_ranges_require_matching_instrument(self):
+        cases = (
+            ("Agilent Technologies,34450A,123,1.0", True),
+            ("Keysight Technologies,34450A,123,1.0", True),
+            ("Keysight Technologies,EDU34450A,123,1.0", False),
+            ("Other,34450A,123,1.0", False),
+            ("34450A", False),
+        )
+        for identity, supported in cases:
+            with self.subTest(identity=identity):
+                device = FakeInstrument()
+                manager = FakeManager((), {"USB0::TEST": device})
+                with self.install_pyvisa(manager), patch.object(
+                    device, "query", return_value=identity
+                ) as query:
+                    if supported:
+                        self.assertEqual(
+                            get_34450a_dc_voltage_ranges("USB0::TEST", timeout_ms=1234),
+                            (0.1, 1.0, 10.0, 100.0, 1000.0),
+                        )
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            get_34450a_dc_voltage_ranges("USB0::TEST", timeout_ms=1234)
+                query.assert_called_once_with("*IDN?")
+                self.assertEqual(device.timeout, 1234)
+                self.assertEqual(device.writes, [])
+                self.assertTrue(device.closed)
+                self.assertTrue(manager.closed)
+
+    def test_34450a_range_check_closes_resources_on_query_failure(self):
+        device = FakeInstrument()
+        manager = FakeManager((), {"USB0::TEST": device})
+        with self.install_pyvisa(manager), patch.object(
+            device, "query", side_effect=OSError("communication failed")
+        ), self.assertRaisesRegex(OSError, "communication failed"):
+            get_34450a_dc_voltage_ranges("USB0::TEST")
         self.assertTrue(device.closed)
         self.assertTrue(manager.closed)
 
@@ -859,6 +995,197 @@ class VoltageToolTests(unittest.TestCase):
 
         self.assertEqual(result, 1)
         measure.assert_not_called()
+
+
+class PowerMeasurementTests(unittest.TestCase):
+    install_pyvisa = VoltageToolTests.install_pyvisa
+
+    class Instrument:
+        def __init__(self, selections, readings=(), identity="Voltech,PM1000+,123,4.26"):
+            self.selections = iter(selections)
+            self.readings = iter(readings)
+            self.identity = identity
+            self.writes = []
+            self.closed = False
+
+        def query(self, command):
+            if command == "*IDN?":
+                return self.identity
+            if command == ":FRF?":
+                return next(self.selections)
+            if command == ":FRD?":
+                return next(self.readings)
+            raise AssertionError(command)
+
+        def write(self, command):
+            self.writes.append(command)
+
+        def close(self):
+            self.closed = True
+
+    def test_records_all_selected_fields_and_adds_watts(self):
+        device = self.Instrument(
+            ["Vrms,Arms", *["Vrms,Arms,Watt"] * 5],
+            [" 230.0, 1.5, 345.0", "231,1.4,323.4"],
+        )
+        manager = FakeManager([], {"USB0::TEST": device})
+        sleeps = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "power.txt"
+            with self.install_pyvisa(manager), redirect_stdout(io.StringIO()):
+                values = measure_power("USB0::TEST", 2, 1, output, sleep=sleeps.append)
+            lines = output.read_text().splitlines()
+        self.assertEqual(lines[3], "timestamp_utc\tVrms\tArms\tWatt")
+        self.assertEqual(lines[4].split("\t")[1:], ["230.0", "1.5", "345.0"])
+        self.assertEqual(lines[5].split("\t")[1:], ["231", "1.4", "323.4"])
+        self.assertEqual(values[0], ("230.0", "1.5", "345.0"))
+        self.assertEqual(device.writes, [":SEL:WAT"])
+        self.assertEqual(sleeps, [0.5, 1])
+        self.assertEqual((device.read_termination, device.write_termination), ("\n", "\n"))
+        self.assertTrue(device.closed)
+        self.assertTrue(manager.closed)
+
+    def test_existing_watts_and_bad_reading_or_selection_change(self):
+        cases = [
+            (["Watt,Vrms"] * 2, ["3"], "returned 1 values"),
+            (["Watt,Vrms", "Vrms,Watt"], [], "selection changed"),
+            (["Watt,Vrms"] * 2 + ["Vrms,Watt"], ["3,230"], "selection changed"),
+        ]
+        for selections, readings, error in cases:
+            with self.subTest(error=error, selections=selections), tempfile.TemporaryDirectory() as directory:
+                device = self.Instrument(selections, readings)
+                manager = FakeManager([], {"USB0::TEST": device})
+                output = Path(directory) / "power.txt"
+                with self.install_pyvisa(manager), self.assertRaisesRegex(RuntimeError, error):
+                    measure_power("USB0::TEST", 1, 0, output)
+                self.assertEqual(device.writes, [])
+                self.assertEqual(len(output.read_text().splitlines()), 4)
+                self.assertTrue(device.closed)
+                self.assertTrue(manager.closed)
+
+    def test_rejects_wrong_instrument_and_failed_selection_before_overwriting(self):
+        cases = [
+            (self.Instrument([], identity="Other,DMM,1,1"), "Expected a Voltech"),
+            (self.Instrument(["Vrms", "Vrms"]), "did not add watts"),
+        ]
+        for device, error in cases:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "power.txt"
+                output.write_text("existing data")
+                manager = FakeManager([], {"USB0::TEST": device})
+                with self.install_pyvisa(manager), self.assertRaisesRegex(RuntimeError, error):
+                    measure_power("USB0::TEST", 1, 0, output, sleep=lambda _: None)
+                self.assertEqual(output.read_text(), "existing data")
+                self.assertTrue(device.closed)
+                self.assertTrue(manager.closed)
+
+    def test_cli_scans_without_identifying_and_passes_options(self):
+        with (
+            patch.object(power_cli, "scan_usb", return_value=[("USB0::TEST", "")]) as scan,
+            patch.object(power_cli, "measure_power", return_value=[("2",)]) as measure,
+            patch.object(sys, "argv", ["measure_power.py", "-n", "1", "-i", "0.5", "-o", "power.txt"]),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(power_cli.main(), 0)
+        scan.assert_called_once_with(identify=False)
+        measure.assert_called_once_with("USB0::TEST", count=1, interval=0.5, output=Path("power.txt"))
+
+    def test_empty_selection_adds_watts_and_power_is_not_voltage(self):
+        device = self.Instrument(["", "Watt", "Watt", "Watt"], ["2.5"])
+        manager = FakeManager([], {"USB0::TEST": device})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "power.txt"
+            with self.install_pyvisa(manager), redirect_stdout(io.StringIO()):
+                measure_power("USB0::TEST", 1, 0, output, sleep=lambda _: None)
+            with self.assertRaisesRegex(ValueError, "cannot be analyzed as voltage"):
+                read_voltage_file(output)
+        self.assertEqual(device.writes, [":SEL:WAT"])
+
+    def test_live_callbacks_use_saved_timestamp_and_values(self):
+        device = self.Instrument(["Watt,Vrms,Arms"] * 3, ["2.5,230,0.1"])
+        manager = FakeManager([], {"USB0::TEST": device})
+        fields_seen = []
+        readings_seen = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "power.txt"
+            with self.install_pyvisa(manager), redirect_stdout(io.StringIO()):
+                measure_power(
+                    "USB0::TEST", 1, 0, output,
+                    on_fields=fields_seen.append,
+                    on_reading=lambda timestamp, reading: readings_seen.append((timestamp, reading)),
+                )
+            row = output.read_text().splitlines()[-1].split("\t")
+        self.assertEqual(fields_seen, [["Watt", "Vrms", "Arms"]])
+        self.assertEqual(readings_seen[0][0].isoformat(), row[0])
+        self.assertEqual(readings_seen[0][1], tuple(row[1:]))
+
+    def test_live_plot_failure_preserves_recorded_row_and_closes_instrument(self):
+        device = self.Instrument(["Watt,Vrms,Arms"] * 3, ["overload,230,0.1"])
+        manager = FakeManager([], {"USB0::TEST": device})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "power.txt"
+            with self.install_pyvisa(manager), self.assertRaisesRegex(RuntimeError, "Cannot plot"):
+                measure_power(
+                    "USB0::TEST", 1, 0, output,
+                    on_reading=MagicMock(side_effect=RuntimeError("Cannot plot overload")),
+                )
+            self.assertEqual(output.read_text().splitlines()[-1].split("\t")[1:],
+                             ["overload", "230", "0.1"])
+        self.assertTrue(device.closed)
+        self.assertTrue(manager.closed)
+
+    def test_live_plot_maps_fields_and_rejects_bad_values(self):
+        plot = LivePowerPlot.__new__(LivePowerPlot)
+        plot.plt = MagicMock()
+        plot.plt.fignum_exists.return_value = True
+        plot.figure = MagicMock()
+        plot.axes = [MagicMock() for _ in range(3)]
+        plot.lines = [MagicMock() for _ in range(3)]
+        plot.indices = []
+        plot.times = []
+        plot.values = [[], [], []]
+        plot.started = None
+        plot.set_fields(["Arms", "Watt", "Vrms"])
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        plot.update(start, ("1", "3", "230"))
+        plot.update(start + timedelta(seconds=2), ("2", "5", "231"))
+        self.assertEqual(plot.times, [0, 2])
+        self.assertEqual(plot.values, [[3, 5], [230, 231], [1, 2]])
+        with self.assertRaisesRegex(RuntimeError, "Cannot plot"):
+            plot.update(start, ("1", "nan", "230"))
+        self.assertEqual(plot.times, [0, 2])
+        with self.assertRaisesRegex(RuntimeError, "requires exactly one vrms"):
+            plot.set_fields(["Watt", "Arms"])
+        plot.plt.fignum_exists.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "closed before"):
+            plot.wait(1)
+
+    def test_live_cli_enables_callbacks_and_closes_plot(self):
+        plot = MagicMock()
+        with (
+            patch("measurement.live_power_plot.LivePowerPlot", return_value=plot),
+            patch.object(power_cli, "measure_power", return_value=[("2",)]) as measure,
+            patch.object(sys, "argv", ["measure_power.py", "USB0::TEST", "--live", "-n", "1"]),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(power_cli.main(), 0)
+        self.assertIs(measure.call_args.kwargs["on_fields"], plot.set_fields)
+        self.assertIs(measure.call_args.kwargs["on_reading"], plot.update)
+        self.assertIs(measure.call_args.kwargs["sleep"], plot.wait)
+        plot.show.assert_called_once_with()
+        plot.close.assert_called_once_with()
+
+    def test_live_cli_closes_plot_on_measurement_failure(self):
+        plot = MagicMock()
+        with (
+            patch("measurement.live_power_plot.LivePowerPlot", return_value=plot),
+            patch.object(power_cli, "measure_power", side_effect=RuntimeError("measurement failed")),
+            patch.object(sys, "argv", ["measure_power.py", "USB0::TEST", "--live"]),
+            self.assertRaisesRegex(RuntimeError, "measurement failed"),
+        ):
+            power_cli.main()
+        plot.show.assert_not_called()
+        plot.close.assert_called_once_with()
 
 
 if __name__ == "__main__":
